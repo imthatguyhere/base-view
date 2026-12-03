@@ -1,0 +1,315 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<meta name="referrer" content="no-referrer">
+<title>Base View</title>
+<style>
+  :root {
+    --bg: #1a0b2e;
+    --fg: #efe6ff;
+    --accent: #3b1d66;
+    --accent-hover: #532a8f;
+    --border: #7c4dcc;
+    color-scheme: dark;
+  }
+
+  * { box-sizing: border-box; }
+
+  html, body { margin: 0; background: var(--bg); color: var(--fg); }
+
+  body {
+    display: flex;
+    min-height: 100vh;
+    font: 16px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+
+  /* margin:auto centers without clipping when the image overflows the page */
+  #image { display: none; margin: auto; }
+
+  /* Fit to screen: never larger than the viewport, aspect ratio preserved */
+  body.fit #image { max-width: 100vw; max-height: 100vh; width: auto; height: auto; }
+
+  /* Full size: natural dimensions, the page scrolls if needed */
+  body.full #image { max-width: none; max-height: none; }
+
+  #error {
+    margin: auto;
+    padding: 1rem 1.5rem;
+    max-width: 32rem;
+    text-align: center;
+    color: #ffd2e0;
+  }
+
+  #toggle {
+    position: fixed;
+    top: 12px;
+    right: 12px;
+    z-index: 10;
+    padding: 0.5rem 0.9rem;
+    font: inherit;
+    font-size: 0.9rem;
+    color: var(--fg);
+    background: var(--accent);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    cursor: grab;
+    touch-action: none;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  #toggle.dragging { cursor: grabbing; }
+  #toggle:hover, #toggle:focus-visible { background: var(--accent-hover); }
+  #toggle[hidden] { display: none; }
+</style>
+</head>
+<body>
+<button id="toggle" type="button" hidden></button>
+<img id="image" alt="Decoded image">
+<div id="error" role="alert" hidden></div>
+<noscript><p style="margin:auto">Base View needs JavaScript enabled.</p></noscript>
+
+<script>
+"use strict";
+
+/** Maximum accepted length (in characters) of the base64 payload from the URL. */
+const MAX_INPUT_CHARS = 200000;
+
+/** Query string parameter used when there is no URL fragment. */
+const QUERY_PARAM = "d";
+
+/** Number of leading bytes inspected when sniffing SVG text. */
+const SVG_SNIFF_BYTES = 2048;
+
+const imageEl = document.getElementById("image");
+const errorEl = document.getElementById("error");
+const toggleEl = document.getElementById("toggle");
+
+/** Pointer movement (in pixels) before a press on the toggle button becomes a drag instead of a click. */
+const DRAG_THRESHOLD = 4;
+
+/** Active drag state for the toggle button, or null. @type {{id:number,dx:number,dy:number,sx:number,sy:number,moved:boolean}|null} */
+let drag = null;
+
+/** True right after a drag ends, so the click the browser fires on release is ignored. */
+let suppressClick = false;
+
+/** Blob URL currently shown, kept so it can be revoked on page hide. @type {string|null} */
+let blobUrl = null;
+
+/** The user's manual choice ("fit" or "full"), or null to use the automatic default. @type {string|null} */
+let userMode = null;
+
+/**
+ * Reads the raw payload from the URL: the fragment first, then the `d` query parameter.
+ * @returns {string} The raw (still un-normalized) payload, or an empty string.
+ */
+function getPayload() {
+  let hash = location.hash.slice(1);
+  if (hash) {
+    //=-- A literal "+" must stay "+" in a fragment, so only percent-decode.
+    try { hash = decodeURIComponent(hash); } catch (e) { /* keep the raw fragment */ }
+    return hash;
+  }
+  return new URLSearchParams(location.search).get(QUERY_PARAM) || "";
+}
+
+/**
+ * Normalizes the many base64 spellings into canonical padded base64.
+ * Handles `data:` prefixes, whitespace, URL-safe characters, `+` turned into spaces, and missing padding.
+ * @param {string} raw The raw payload.
+ * @returns {string} Canonical base64.
+ * @throws {Error} When the payload is empty or is not valid base64.
+ */
+function normalizeBase64(raw) {
+  let s = raw.replace(/^\s*data:[^,]*,/i, "");
+  s = s.replace(/ /g, "+").replace(/[\r\n\t]/g, "");
+  s = s.replace(/-/g, "+").replace(/_/g, "/").replace(/=+$/, "");
+  if (!s) throw new Error("No image data found in the URL.");
+  if (!/^[A-Za-z0-9+/]+$/.test(s) || s.length % 4 === 1) {
+    throw new Error("The data in the URL is not valid base64.");
+  }
+  return s + "===".slice((s.length + 3) % 4);
+}
+
+/**
+ * Decodes canonical base64 into bytes.
+ * @param {string} b64 Canonical padded base64.
+ * @returns {Uint8Array} The decoded bytes.
+ * @throws {Error} When decoding fails.
+ */
+function decodeBase64(b64) {
+  let bin;
+  try { bin = atob(b64); } catch (e) { throw new Error("The data in the URL is not valid base64."); }
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes;
+}
+
+/**
+ * Checks whether the bytes at an offset match an ASCII string.
+ * @param {Uint8Array} bytes The data.
+ * @param {number} offset Start offset.
+ * @param {string} text ASCII text to compare.
+ * @returns {boolean} True when every character matches.
+ */
+function hasAscii(bytes, offset, text) {
+  for (let i = 0; i < text.length; i++) {
+    if (bytes[offset + i] !== text.charCodeAt(i)) return false;
+  }
+  return true;
+}
+
+/**
+ * Detects the real image type from magic bytes. A declared MIME type is never trusted.
+ * @param {Uint8Array} bytes The decoded data.
+ * @returns {string|null} A MIME type, or null when the data is not a recognized image.
+ */
+function detectMime(bytes) {
+  if (bytes.length >= 8 && bytes[0] === 0x89 && hasAscii(bytes, 1, "PNG\r\n\x1a\n")) return "image/png";
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return "image/jpeg";
+  if (hasAscii(bytes, 0, "GIF87a") || hasAscii(bytes, 0, "GIF89a")) return "image/gif";
+  if (hasAscii(bytes, 0, "RIFF") && hasAscii(bytes, 8, "WEBP")) return "image/webp";
+  if (hasAscii(bytes, 0, "BM")) return "image/bmp";
+  if (bytes.length >= 4 && bytes[0] === 0 && bytes[1] === 0 && bytes[2] === 1 && bytes[3] === 0) return "image/x-icon";
+  if (hasAscii(bytes, 4, "ftyp") && (hasAscii(bytes, 8, "avif") || hasAscii(bytes, 8, "avis"))) return "image/avif";
+
+  //=-- SVG is text: it must start with "<" (after any BOM/whitespace) and contain an <svg> element.
+  const head = new TextDecoder("utf-8").decode(bytes.subarray(0, SVG_SNIFF_BYTES)).trimStart();
+  if (head.charAt(0) === "<" && /<svg[\s>]/i.test(head)) return "image/svg+xml";
+
+  return null;
+}
+
+/**
+ * Shows an error message. Uses textContent only, so input can never be interpreted as HTML.
+ * @param {string} message The message to show.
+ */
+function showError(message) {
+  imageEl.style.display = "none";
+  toggleEl.hidden = true;
+  errorEl.textContent = message;
+  errorEl.hidden = false;
+}
+
+/**
+ * Whether the image is larger than the visible page in either dimension.
+ * @returns {boolean} True when fit-to-screen would shrink the image.
+ */
+function imageExceedsViewport() {
+  const doc = document.documentElement;
+  return imageEl.naturalWidth > doc.clientWidth || imageEl.naturalHeight > doc.clientHeight;
+}
+
+/**
+ * Applies the current view mode and updates the toggle button.
+ * Default is full size, or fit when the image exceeds the page. The toggle is hidden when the image already fits.
+ */
+function applyMode() {
+  const exceeds = imageExceedsViewport();
+  const mode = exceeds ? (userMode || "fit") : "full";
+  document.body.classList.toggle("fit", mode === "fit");
+  document.body.classList.toggle("full", mode === "full");
+  toggleEl.hidden = !exceeds;
+  toggleEl.textContent = mode === "fit" ? "Full size" : "Fit to screen";
+  toggleEl.setAttribute("aria-label", toggleEl.textContent);
+  clampToggle();
+}
+
+/**
+ * Moves the toggle button to a position, kept fully inside the visible page.
+ * @param {number} left Desired left edge in pixels.
+ * @param {number} top Desired top edge in pixels.
+ */
+function placeToggle(left, top) {
+  const doc = document.documentElement;
+  const maxLeft = Math.max(0, doc.clientWidth - toggleEl.offsetWidth);
+  const maxTop = Math.max(0, doc.clientHeight - toggleEl.offsetHeight);
+  toggleEl.style.left = Math.min(Math.max(0, left), maxLeft) + "px";
+  toggleEl.style.top = Math.min(Math.max(0, top), maxTop) + "px";
+  toggleEl.style.right = "auto";
+}
+
+/** Re-clamps a dragged toggle button after a resize or label change. Does nothing if it was never dragged. */
+function clampToggle() {
+  if (toggleEl.hidden || !toggleEl.style.left) return;
+  placeToggle(parseFloat(toggleEl.style.left), parseFloat(toggleEl.style.top));
+}
+
+/**
+ * Renders the decoded bytes as an image via a Blob URL.
+ * @param {Uint8Array} bytes The decoded image bytes.
+ * @param {string} mime The detected MIME type.
+ */
+function render(bytes, mime) {
+  blobUrl = URL.createObjectURL(new Blob([bytes], { type: mime }));
+  imageEl.onload = function () {
+    errorEl.hidden = true;
+    imageEl.style.display = "block";
+    applyMode();
+  };
+  imageEl.onerror = function () { showError("The image data could not be displayed."); };
+  imageEl.src = blobUrl;
+}
+
+/** Reads the URL, validates the payload, and renders the image or an error. */
+function main() {
+  try {
+    const raw = getPayload();
+    if (raw.length > MAX_INPUT_CHARS) {
+      throw new Error("The data in the URL is too large (limit: " + MAX_INPUT_CHARS.toLocaleString("en-US") + " characters).");
+    }
+    const bytes = decodeBase64(normalizeBase64(raw));
+    const mime = detectMime(bytes);
+    if (!mime) throw new Error("The data in the URL is not a recognized image.");
+    render(bytes, mime);
+  } catch (e) {
+    showError(e.message);
+  }
+}
+
+toggleEl.addEventListener("pointerdown", function (e) {
+  if (e.button !== 0) return;
+  const rect = toggleEl.getBoundingClientRect();
+  drag = { id: e.pointerId, dx: e.clientX - rect.left, dy: e.clientY - rect.top, sx: e.clientX, sy: e.clientY, moved: false };
+  toggleEl.setPointerCapture(e.pointerId);
+});
+toggleEl.addEventListener("pointermove", function (e) {
+  if (!drag || e.pointerId !== drag.id) return;
+  if (!drag.moved) {
+    if (Math.hypot(e.clientX - drag.sx, e.clientY - drag.sy) < DRAG_THRESHOLD) return;
+    drag.moved = true;
+    toggleEl.classList.add("dragging");
+  }
+  placeToggle(e.clientX - drag.dx, e.clientY - drag.dy);
+});
+/**
+ * Ends a drag. If the pointer actually moved, the click that follows is suppressed.
+ * @param {PointerEvent} e The pointerup or pointercancel event.
+ */
+function endDrag(e) {
+  if (!drag || e.pointerId !== drag.id) return;
+  if (drag.moved) {
+    suppressClick = true;
+    setTimeout(function () { suppressClick = false; }, 0);
+  }
+  drag = null;
+  toggleEl.classList.remove("dragging");
+}
+toggleEl.addEventListener("pointerup", endDrag);
+toggleEl.addEventListener("pointercancel", endDrag);
+toggleEl.addEventListener("click", function () {
+  if (suppressClick) { suppressClick = false; return; }
+  userMode = document.body.classList.contains("fit") ? "full" : "fit";
+  applyMode();
+});
+window.addEventListener("resize", function () { if (imageEl.naturalWidth) applyMode(); });
+window.addEventListener("hashchange", function () { location.reload(); });
+window.addEventListener("pagehide", function () { if (blobUrl) URL.revokeObjectURL(blobUrl); });
+
+main();
+</script>
+</body>
+</html>
